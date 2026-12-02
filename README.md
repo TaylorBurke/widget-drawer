@@ -50,9 +50,13 @@ settings come back intact when you restore it:
 { "id": "taylorburke.widget-drawer", "parked": [ { "id": "widget.torrents" } ] }
 ```
 
-Every change goes through `bin/drawerctl`, which writes `shell.json` the same
-way `omarchy bar` does (Omarchy's `omarchy-shell-config` helper: atomic write,
-then a shell config reload). You can use it from a terminal too:
+Changes go through `bin/drawerctl`, built on Omarchy's `omarchy-shell-config`
+helpers. It writes from a snapshot and replaces `shell.json` (atomically, then
+asks the shell to reload) only if the file still matches the snapshot just
+before the swap, so a bar edit saved while it works is almost never
+overwritten. A half-written or empty `shell.json` is waited for; one that
+stays empty means Omarchy's defaults, as it does for Omarchy. You can use it
+from a terminal too:
 
 ```sh
 drawerctl list               # JSON: widgets on the bar and in the drawer
@@ -73,6 +77,10 @@ drawerctl park-tray          # park everything sitting in the tray drawer
   character in it). Widgets with none show a generic icon.
 - Removing the drawer from the bar removes its entry, and with it the parked
   list. Restore anything you want to keep first.
+- The shell keeps its own copy of `shell.json` and takes no lock when it saves.
+  A bar edit made in the instant after `drawerctl` saves, before the shell has
+  reloaded, can still undo that save. Run `tests/concurrent-edit.sh` to check
+  the overlap `drawerctl` does handle.
 
 ## Uninstall
 

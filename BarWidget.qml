@@ -31,16 +31,21 @@ BarWidget {
   function refresh() { listProc.running = true }
 
   property var pending: []
+  property var current: null
   property string pendingInput: ""
   // `input`, when given, goes to the helper's stdin, never its argument list,
   // so a widget's saved settings can't be read from /proc/<pid>/cmdline.
-  function run(args, input) {
-    pending.push({ cmd: [ctl].concat(args), input: input === undefined ? "" : input })
+  // `retries`: how many times to re-run the job if drawerctl says the failure
+  // was temporary (exit 75: lock busy, or shell.json kept changing). Used where
+  // a lost job loses data, e.g. adopt, whose widget the bar already deleted.
+  function run(args, input, retries) {
+    pending.push({ cmd: [ctl].concat(args), input: input === undefined ? "" : input, retries: retries || 0 })
     if (!actionProc.running) next()
   }
   function next() {
-    if (pending.length === 0) return
+    if (pending.length === 0 || actionProc.running || retryWait.running) return
     var job = pending.shift()
+    current = job
     pendingInput = job.input
     actionProc.command = job.cmd
     actionProc.stdinEnabled = job.input !== ""
@@ -74,7 +79,17 @@ BarWidget {
       root.lastError = ""
       if (root.pendingInput !== "") { write(root.pendingInput + "\n"); root.pendingInput = "" }
     }
-    onExited: { root.refresh(); root.next() }
+    onExited: function(exitCode) {
+      var job = root.current
+      root.current = null
+      if (exitCode === 75 && job && job.retries > 0) {
+        job.retries--
+        root.pending.unshift(job)
+        retryWait.restart()
+      }
+      root.refresh()
+      root.next()
+    }
   }
 
   // Drag-to-park. Omarchy's bar owns the whole drag and gives plugins no drop
@@ -90,7 +105,7 @@ BarWidget {
     var waiting = trayEntries.filter(function(e) {
       return (typeof e === "object" ? e.id : e) !== root.moduleName
     })
-    if (waiting.length > 0) root.run(["park-tray"])
+    if (waiting.length > 0) root.run(["park-tray"], "", 3)
   }
   // Dropping onto the popup card is outside the bar strip, so the bar treats
   // it as "drag off to remove" and deletes the widget. If the popup was open
@@ -129,7 +144,7 @@ BarWidget {
       adoptTimer.stop()
       dragSnapshot = null
       if (autoPark && popupSeenDuringDrag && (!cursorOk || releasedOverCard))
-        gone.forEach(function(id) { root.run(["adopt"], JSON.stringify(before[id])) })
+        gone.forEach(function(id) { root.run(["adopt"], JSON.stringify(before[id]), 3) })
       return
     }
     if (++adoptTries >= 6) { adoptTimer.stop(); dragSnapshot = null }
@@ -195,6 +210,7 @@ BarWidget {
   onAutoParkChanged: parkTray()
   Timer { id: parkSettle; interval: 400; onTriggered: root.parkTray() }
   Timer { id: adoptTimer; interval: 500; repeat: true; onTriggered: root.checkRemoved() }
+  Timer { id: retryWait; interval: 1000; onTriggered: root.next() }
 
   // Deadlines: list, park and restore are quick CLI calls. If one hangs,
   // kill it rather than leave the queue wedged behind it.
