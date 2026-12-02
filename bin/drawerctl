@@ -3,14 +3,18 @@
 #
 # Parked entries are kept, settings and all, in a "parked" array on the
 # drawer's own layout entry in ~/.config/omarchy/shell.json, so restoring one
-# brings back exactly what was on the bar. Writes go through Omarchy's own
-# omarchy-shell-config commit(), same as `omarchy bar`.
+# brings back exactly what was on the bar. Writes use Omarchy's own
+# omarchy-shell-config helpers, with a commit() that won't overwrite a bar edit
+# saved while it worked (see below).
 #
 #   drawerctl list           JSON: {drawer, bar:[{id,name,section}], parked:[{id,name}]}
 #   drawerctl park <id>      Move a widget from the bar into the drawer
 #   drawerctl restore <id>   Put a parked widget back on the bar, just after the drawer
 #   drawerctl park-tray      Move every widget in the tray's drawer into the drawer
-#   drawerctl adopt <json>   Park a widget the bar already deleted, from its saved entry
+#   drawerctl adopt          Park a widget the bar already deleted, from its saved
+#                            entry (one JSON line on stdin)
+#
+# Exit 1 is a real error; 75 is temporary (lock busy, shell.json kept changing).
 set -euo pipefail
 
 : "${OMARCHY_PATH:=/usr/share/omarchy}"
@@ -18,6 +22,123 @@ export OMARCHY_PATH
 source omarchy-shell-config
 
 DRAWER="taylorburke.widget-drawer"
+
+# Writes. Omarchy's commit() reads shell.json, transforms it and moves the
+# result over it, so a bar edit the shell saves in between is overwritten.
+# This one works from a snapshot and only replaces the file if it still
+# matches; otherwise it starts again from the new file. The temp file sits
+# beside shell.json, so the replace is an atomic rename (a move from /tmp is a
+# copy when /tmp is another filesystem, and the shell could read half a file).
+# The lock (on the config directory, so no lock file is left behind)
+# serializes drawerctl runs only: the shell itself takes no lock, so
+# a write landing between the check and the rename can still be lost.
+# Exit 75 (EX_TEMPFAIL) marks a failure that's worth retrying: the lock was
+# busy or shell.json never held still. The widget retries those.
+fail_temp() {
+  echo "${0##*/}: $*" >&2
+  exit 75
+}
+
+# Omarchy's refresh_shell_config, with a timeout: the lock is held through it,
+# so a wedged shell mustn't hold up every other drawer change. A shell that
+# timed out isn't asked again with rescanPlugins (Omarchy's fallback for an
+# older shell without reloadConfig).
+refresh_shell() {
+  local rc=0
+  timeout 2 omarchy-shell shell reloadConfig >/dev/null 2>&1 || rc=$?
+  if [[ $rc -ne 0 && $rc -ne 124 ]]; then
+    timeout 2 omarchy-shell -q shell rescanPlugins >/dev/null 2>&1 || true
+  fi
+}
+
+_DRAWER_TMPS=()
+cleanup_drawer_tmps() {
+  if [[ ${#_DRAWER_TMPS[@]} -gt 0 ]]; then rm -f "${_DRAWER_TMPS[@]}"; fi
+  cleanup_shell_config_tmp
+}
+trap cleanup_drawer_tmps EXIT
+
+commit() {
+  local program=$1 dir src snap out err bad lock tries empties=0 invalid=0 bad_same=1
+  shift
+  dir=$(dirname "$CONFIG_FILE")
+  mkdir -p "$dir"
+  exec {lock}<"$dir"
+  # Worst case, lock wait (2 s) + retry sleeps (1.4 s) + reload (2 s, or 4 s
+  # if the first call fails fast) stays under the widget's 10 s deadline, so
+  # a run isn't killed between its write and the shell reload.
+  flock -w 2 "$lock" || fail_temp "another drawer change is still running"
+  # Leftovers from a run that was killed outright (the EXIT trap never ran).
+  find "$dir" -maxdepth 1 -type f \( -name '.shell.json.snap.*' -o -name '.shell.json.new.*' \
+    -o -name '.shell.json.err.*' -o -name '.shell.json.bad.*' \) -mmin +1 -delete 2>/dev/null || true
+  snap=$(mktemp "$dir/.shell.json.snap.XXXXXX")
+  out=$(mktemp "$dir/.shell.json.new.XXXXXX")
+  err=$(mktemp "$dir/.shell.json.err.XXXXXX")
+  bad=$(mktemp "$dir/.shell.json.bad.XXXXXX")
+  _DRAWER_TMPS+=("$snap" "$out" "$err" "$bad")
+  : >"$err"
+  for tries in 1 2 3 4 5; do
+    [[ $tries -eq 1 ]] || sleep "0.$tries"
+    if [[ -e $CONFIG_FILE && ! -s $CONFIG_FILE ]] && (( ++empties < 5 )); then continue; fi
+    src=$(commit_source "$empties")
+    [[ -n $src ]] || continue
+    cp "$src" "$snap"
+    # A copy taken mid-save (by a writer that doesn't rename) won't parse, and
+    # the writer may pause long enough for the file to look settled. So a
+    # snapshot that isn't JSON is retried, and shell.json only counts as broken
+    # if it was the same invalid file on every attempt (about 1.4 s).
+    if ! jq empty <"$snap" 2>"$err"; then
+      if (( invalid++ == 0 )); then cp "$snap" "$bad"; elif ! cmp -s "$snap" "$bad"; then bad_same=0; fi
+      [[ $tries -lt 5 ]] && continue
+      if (( invalid < 5 || ! bad_same )) || ! cmp -s "$snap" "$src"; then
+        fail_temp "shell.json was being rewritten; try again"
+      fi
+      cat "$err" >&2
+      fail "shell.json isn't valid JSON; fix it and try again"
+    fi
+    # Valid JSON that the edit rejects (not on the bar, not parked) is real.
+    if ! jq -S -e "$@" "$program" <"$snap" >"$out" 2>"$err"; then
+      if [[ $(commit_source "$empties") == "$src" ]] && cmp -s "$snap" "$src"; then
+        cat "$err" >&2
+        fail "could not update shell config"
+      fi
+      continue
+    fi
+    : >"$err"
+    # Nothing to change: don't write (or make the shell reload) at all.
+    if jq -S "$NORMALIZE" <"$snap" | cmp -s - "$out"; then
+      exec {lock}>&-
+      return 0
+    fi
+    if [[ $(commit_source "$empties") == "$src" ]] && cmp -s "$snap" "$src"; then
+      [[ ! -e $CONFIG_FILE ]] || chmod --reference="$CONFIG_FILE" "$out"
+      mv -f "$out" "$CONFIG_FILE"
+      rm -f "$snap" "$err" "$bad"
+      # Hold the lock until the shell has been told to reload, so the next
+      # drawerctl run doesn't start while the shell still has the old config.
+      refresh_shell
+      exec {lock}>&-
+      return 0
+    fi
+  done
+  # The last attempt's own error, if it had one, says more than "kept changing".
+  [[ ! -s $err ]] || cat "$err" >&2
+  fail_temp "shell.json kept changing while the drawer was saving; try again"
+}
+
+# Which file commit() works from. Omarchy's source_file() falls back to the
+# defaults whenever shell.json is empty, but an existing empty shell.json is
+# usually one being rewritten in place; working from the defaults then would
+# replace the whole config. So commit() retries an empty file, and only one
+# found empty on every attempt ($1, the count, reaches 5) means the defaults.
+# Prints nothing when the file is empty and that isn't settled yet.
+commit_source() {
+  if [[ ! -e $CONFIG_FILE ]] || [[ $1 -ge 5 && ! -s $CONFIG_FILE ]]; then
+    printf '%s\n' "$DEFAULTS_FILE"
+  elif [[ -s $CONFIG_FILE ]]; then
+    printf '%s\n' "$CONFIG_FILE"
+  fi
+}
 
 # id -> display name, from the plugin catalog. Unknown ids fall back to the id.
 names() {
@@ -102,18 +223,13 @@ cmd_restore() {
 
 # Widgets dragged into the tray's drawer section get parked. Omarchy lets you
 # drop a widget there but not onto a plugin's icon, so the tray drawer is the
-# drop target. Prints how many were waiting; commits only if there were any.
+# drop target. With nothing waiting, or no drawer on the bar, nothing changes
+# and commit() writes nothing.
 cmd_park_tray() {
-  local waiting
-  waiting=$(jq --arg drawer "$DRAWER" "$NORMALIZE | $DEFS"'
-    if drawer_section == null then 0
-    else [(.bar.layout.tray // [])[] | select(entry_id != $drawer)] | length end
-  ' "$(source_file)")
-  echo "$waiting"
-  [[ $waiting -gt 0 ]] || return 0
   commit "$NORMALIZE | $DEFS"'
     drawer_section as $ds
     | [(.bar.layout.tray // [])[] | select(entry_id != $drawer)] as $moved
+    | if $ds == null or ($moved | length) == 0 then . else .
     | ($moved | map(entry_id)) as $ids
     | .bar.layout.tray |= map(select(entry_id == $drawer))
     | .bar.layout[$ds] |= map(
@@ -121,6 +237,7 @@ cmd_park_tray() {
           (if type == "object" then . else {id: .} end)
           | .parked = (((.parked // []) | map(select(entry_id as $e | ($ids | index($e)) == null))) + $moved)
         else . end)
+    end
   ' --arg drawer "$DRAWER"
 }
 
@@ -128,11 +245,16 @@ cmd_park_tray() {
 # drawer's popup). The caller supplies the entry it saved before the drag, so
 # the widget's settings survive. If the widget is still on the bar, it is moved.
 cmd_adopt() {
-  local entry id
-  # The entry carries the widget's saved settings, so it arrives on stdin (one
-  # JSON line) and reaches jq through the environment. Neither goes in argv,
+  local entry=${1:-} id
+  # The entry carries the widget's saved settings, so pass it on stdin (one
+  # JSON line); from there it reaches jq through the environment, out of argv,
   # where other local users could read it from /proc.
-  IFS= read -r entry || true
+  # Compatibility only, don't use it: an argument is accepted too. The shell
+  # keeps a loaded widget's code until it restarts, so after an upgrade from
+  # 1.1.0 the old widget still passes the entry that way, and refusing it would
+  # lose a widget the bar has already deleted. That caller has already put it
+  # in argv; reading it here adds nothing. Drop this once 1.1.0 is long gone.
+  [[ -n $entry ]] || IFS= read -r entry || true
   [[ -n $entry ]] || fail "usage: echo <entry-json> | drawerctl adopt"
   jq -e 'type == "object" or type == "string"' <<<"$entry" >/dev/null 2>&1 || fail "adopt: entry must be a JSON object or string"
   id=$(jq -r 'if type == "object" then (.id // "") else . end' <<<"$entry")
@@ -156,6 +278,6 @@ case "${1:-}" in
   park) [[ -n ${2:-} ]] || fail "usage: drawerctl park <id>"; cmd_park "$2" ;;
   restore) [[ -n ${2:-} ]] || fail "usage: drawerctl restore <id>"; cmd_restore "$2" ;;
   park-tray) cmd_park_tray ;;
-  adopt) cmd_adopt ;;
-  *) echo "usage: drawerctl list | park <id> | restore <id> | park-tray | adopt (entry JSON on stdin)" >&2; exit 2 ;;
+  adopt) cmd_adopt "${2:-}" ;;
+  *) echo "usage: drawerctl list | park <id> | restore <id> | park-tray | adopt (entry JSON on stdin; the old 'adopt <json>' form is deprecated: it puts settings in argv)" >&2; exit 2 ;;
 esac
